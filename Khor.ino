@@ -1,6 +1,6 @@
 /*
-  Mono synth, Moog-style 3-oscillator unison, legato note-stack, ADSR. Mozzi + MIDI.
-  Arduino Uno R3.
+  Khor - mono synth, Moog-style 3-oscillator unison, legato note-stack, ADSR.
+  Mozzi + MIDI. Arduino Uno R3.
 
   Audio out : pin 9 (Mozzi standard PWM mode)
   MIDI in   : RX (pin 0), via MIDI Library
@@ -9,6 +9,7 @@
   A2        : attack time
   A3        : release time (how long the note tails off after note-off)
   A4        : lowpass filter cutoff
+  A5        : master volume
 
   Legato note-stack: holding a note and playing another just moves the pitch,
   no envelope retrigger. Releasing the top note falls back to whatever's
@@ -16,9 +17,12 @@
   only releases on 1->0 (last finger off).
 */
 
-// Overall output trim. 1.0 = unity, lower it if the signal is too hot.
-float masterVolume = 0.7f;
-int16_t masterVolumeQ8; // precomputed fixed-point version, set from masterVolume in setup()
+// Master volume, pot on A5. Integer only: a float multiply per sample starves
+// the audio buffer and you get the chopper sound. masterGain is a single byte so
+// updateAudio always sees a whole value, gainSmooth is its 8.8 fixed-point
+// accumulator - smoothing in 8.8 keeps ADC jitter from stepping the gain audibly.
+uint8_t masterGain = 0;
+uint16_t gainSmooth = 0;
 
 #define MOZZI_CONTROL_RATE 128
 #include <Mozzi.h>
@@ -94,8 +98,6 @@ void setup() {
   MIDI.begin(2); // channel 2 only
   MIDI.turnThruOff(); // no pass-through needed, and it corrupts the RX line otherwise
 
-  masterVolumeQ8 = (int16_t)(masterVolume * 256);
-
   env.setADLevels(255, 200);
   env.setTimes(10, 120, 20000, 250); // standard ADSR, sustain held open for performance
 
@@ -118,6 +120,11 @@ void updateControl() {
   env.setReleaseTime(releaseMs);
 
   filterCutoff = mozziAnalogRead<8>(A4);
+
+  // one-pole smoothing, ~60ms at 128 Hz control rate
+  uint16_t gainTarget = (uint16_t)mozziAnalogRead<8>(A5) << 8;
+  gainSmooth += (int16_t)(((int32_t)gainTarget - gainSmooth) >> 3);
+  masterGain = gainSmooth >> 8;
 }
 
 AudioOutput updateAudio() {
@@ -129,7 +136,8 @@ AudioOutput updateAudio() {
   int8_t mixed = (int8_t)((osc1.next() + osc2.next() + osc3.next()) / 3);
   int16_t enveloped = ((int16_t)mixed * (int16_t)env.next()) >> 8;
   filterState += ((int32_t)(enveloped - filterState) * filterCutoff) >> 8;
-  int16_t out = (filterState * masterVolumeQ8) >> 8;
+  // filterState stays within +/-128, so * 255 can't overflow the 16-bit multiply
+  int16_t out = (filterState * masterGain) >> 8;
   return MonoOutput::from8Bit((int8_t)out);
 }
 
